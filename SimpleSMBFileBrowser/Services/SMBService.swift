@@ -17,6 +17,10 @@ actor SMBService {
     private let timeout: TimeInterval
     private var password: String?
     private var client: (any SMBClient)?
+    /// The connection being set up, so callers that arrive together share it.
+    private var connecting: Task<any SMBClient, any Error>?
+    /// Bumped by `disconnect()`. A connection that finishes afterwards is stale.
+    private var generation = 0
 
     init(
         profile: ServerProfile,
@@ -47,14 +51,43 @@ actor SMBService {
                 kind: .invalidConfiguration, target: profile.host, underlyingDescription: error
             )
         }
-        let newClient = try await mapped {
-            try self.factory.makeClient(for: self.profile, password: self.password, timeout: self.timeout)
+        if password == nil, !profile.saveCredentials, !profile.username.isEmpty {
+            throw BrowseFailure(kind: .passwordRequired, target: profile.host)
         }
-        try await mapped { try await newClient.connect() }
-        client = newClient
+
+        // Actors are re-entrant: the launch connect and the first listing arrive
+        // together, and each used to open its own session and leak one.
+        let task: Task<any SMBClient, any Error>
+        if let connecting {
+            task = connecting
+        } else {
+            let (factory, profile, password, timeout) = (factory, profile, password, timeout)
+            task = Task {
+                let newClient = try factory.makeClient(for: profile, password: password, timeout: timeout)
+                try await newClient.connect()
+                return newClient
+            }
+            connecting = task
+        }
+
+        let started = generation
+        do {
+            let newClient = try await task.value
+            guard started == generation else {
+                await newClient.disconnect()
+                throw BrowseFailure(kind: .cancelled, target: profile.host)
+            }
+            client = newClient
+            connecting = nil
+        } catch {
+            if started == generation { connecting = nil }
+            throw BrowseFailure(error: error, target: profile.host)
+        }
     }
 
     func disconnect() async {
+        generation += 1
+        connecting = nil
         guard let client else { return }
         self.client = nil
         await client.disconnect()
@@ -69,15 +102,30 @@ actor SMBService {
     // MARK: - Browsing
 
     func listShares() async throws -> [String] {
-        try await withClient { try await $0.listShares() }
+        try await withClient(retrying: true) { try await $0.listShares() }
+    }
+
+    /// Lists the server's shares without opening one, so a share can be picked
+    /// before its name is known. AMSMB2 uses the server's IPC$ share for this.
+    func discoverShares() async throws -> [String] {
+        guard profile.smbURL != nil else {
+            throw BrowseFailure(kind: .invalidConfiguration, target: profile.host)
+        }
+        do {
+            let probe = try factory.makeClient(for: profile, password: password, timeout: timeout)
+            return try await probe.listShares()
+                .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        } catch {
+            throw BrowseFailure(error: error, target: profile.host)
+        }
     }
 
     func listDirectory(at path: String, recursive: Bool = false) async throws -> [FileItem] {
-        try await withClient { try await $0.listDirectory(at: path, recursive: recursive) }
+        try await withClient(retrying: true) { try await $0.listDirectory(at: path, recursive: recursive) }
     }
 
     func attributes(at path: String) async throws -> FileItem {
-        try await withClient { try await $0.attributes(at: path) }
+        try await withClient(retrying: true) { try await $0.attributes(at: path) }
     }
 
     // MARK: - Mutations
@@ -144,21 +192,46 @@ actor SMBService {
     // MARK: - Plumbing
 
     /// Runs `body` against a connected client, connecting on demand.
-    private func withClient<T>(_ body: (any SMBClient) async throws -> T) async throws -> T {
+    ///
+    /// A server that restarts or a laptop that sleeps leaves a dead session
+    /// behind. It is dropped so the next call reconnects, and read-only calls
+    /// (`retrying`) reconnect and try again straight away. Changes are never
+    /// repeated: the first attempt may have worked before the link dropped.
+    private func withClient<T>(
+        retrying: Bool = false,
+        _ body: (any SMBClient) async throws -> T
+    ) async throws -> T {
         try await connect()
         guard let client else {
             throw BrowseFailure(kind: .other, target: profile.host)
         }
-        return try await mapped { try await body(client) }
+        do {
+            return try await body(client)
+        } catch {
+            guard BrowseFailure.isConnectionLoss(error) else {
+                throw BrowseFailure(operationError: error, target: profile.host)
+            }
+            await discard(client)
+            guard retrying else {
+                throw BrowseFailure(operationError: error, target: profile.host)
+            }
+        }
+
+        try await connect()
+        guard let fresh = self.client else {
+            throw BrowseFailure(kind: .connectionLost, target: profile.host)
+        }
+        do {
+            return try await body(fresh)
+        } catch {
+            if BrowseFailure.isConnectionLoss(error) { await discard(fresh) }
+            throw BrowseFailure(operationError: error, target: profile.host)
+        }
     }
 
-    /// Translates anything thrown into an `BrowseFailure` carrying this profile's
-    /// host, so messages can name the machine that failed.
-    private func mapped<T>(_ body: () async throws -> T) async throws -> T {
-        do {
-            return try await body()
-        } catch {
-            throw BrowseFailure(error: error, target: profile.host)
-        }
+    /// Forgets `dead`, unless another call has already replaced it.
+    private func discard(_ dead: any SMBClient) async {
+        if let client, client as AnyObject === dead as AnyObject { self.client = nil }
+        await dead.disconnect()
     }
 }

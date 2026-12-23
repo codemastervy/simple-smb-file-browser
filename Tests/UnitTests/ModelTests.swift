@@ -312,3 +312,135 @@ final class RecoveryAppTests: XCTestCase {
         XCTAssertNil(RecoveryApp(name: "T", scheme: "   ").launchURL)
     }
 }
+
+final class NameSafetyTests: XCTestCase {
+    func testTraversalAndSeparatorsAreUnsafe() {
+        for name in ["", ".", "..", "a/b", "../../Library/x", "a\0b"] {
+            XCTAssertFalse(BrowsePath.isSafeComponent(name), name)
+        }
+        XCTAssertTrue(BrowsePath.isSafeComponent("..notes.txt"))
+    }
+
+    func testNewNamesOnSharesFollowServerRules() {
+        XCTAssertNil(BrowsePath.validationError(forNewName: "a:b", onShare: false))
+        XCTAssertNotNil(BrowsePath.validationError(forNewName: "a:b", onShare: true))
+        XCTAssertNotNil(BrowsePath.validationError(forNewName: "a\\b", onShare: true))
+        XCTAssertNotNil(BrowsePath.validationError(forNewName: "ends.", onShare: true))
+        XCTAssertNil(BrowsePath.validationError(forNewName: "Holiday 2026", onShare: true))
+        XCTAssertNotNil(BrowsePath.validationError(forNewName: "../x", onShare: false))
+    }
+
+    func testShareSafeName() {
+        XCTAssertEqual(BrowsePath.shareSafeName(for: "9:30 plan?.txt"), "9_30 plan_.txt")
+        XCTAssertEqual(BrowsePath.shareSafeName(for: "dots..."), "dots")
+        XCTAssertEqual(BrowsePath.shareSafeName(for: "..."), "_")
+    }
+
+    func testUniqueNameIgnoresCase() {
+        XCTAssertEqual(BrowsePath.uniqueName(for: "Report.pdf", avoiding: ["report.pdf"]), "Report 2.pdf")
+    }
+
+    func testContainsMatchesWholeComponents() {
+        XCTAssertTrue(BrowsePath.contains("/a/b", in: "/a"))
+        XCTAssertTrue(BrowsePath.contains("/A", in: "/a"))
+        XCTAssertFalse(BrowsePath.contains("/abc", in: "/a"))
+    }
+}
+
+final class SortStabilityTests: XCTestCase {
+    func testTiesAreOrderedByNameInBothDirections() {
+        let items = ["c", "a", "b"].map { FileItem.fixture(path: "/\($0).txt", size: 5) }
+        for direction in SortDirection.allCases {
+            let sorted = items.sorted(by: SortOption(field: .size, direction: direction))
+            XCTAssertEqual(sorted.map(\.name), ["a.txt", "b.txt", "c.txt"])
+        }
+    }
+}
+
+final class ServerAddressTests: XCTestCase {
+    func testFullAddressFillsEveryField() throws {
+        let filled = try XCTUnwrap(ServerProfile().applying(address: "smb://HOME;sam@nas.local:4450/Media/Films"))
+        XCTAssertEqual(filled.host, "nas.local")
+        XCTAssertEqual(filled.port, 4450)
+        XCTAssertEqual(filled.shareName, "Media")
+        XCTAssertEqual(filled.username, "sam")
+        XCTAssertEqual(filled.domain, "HOME")
+    }
+
+    func testWindowsPath() throws {
+        let filled = try XCTUnwrap(ServerProfile().applying(address: "\\\\nas\\My Files"))
+        XCTAssertEqual(filled.host, "nas")
+        XCTAssertEqual(filled.shareName, "My Files")
+    }
+
+    func testPlainHostIsLeftAlone() {
+        XCTAssertNil(ServerProfile().applying(address: "192.168.1.50"))
+        XCTAssertNil(ServerProfile().applying(address: "smb://"))
+    }
+
+    func testIPv6HostMakesAValidURL() {
+        XCTAssertEqual(ServerProfile.fixture(host: "fd00::5").smbURL?.absoluteString, "smb://[fd00::5]")
+    }
+
+    func testHostWithAPathIsRejected() {
+        XCTAssertNotNil(ServerProfile.fixture(host: "nas/Media").validationError)
+        XCTAssertNotNil(ServerProfile.fixture(host: "user@nas").validationError)
+    }
+
+    func testProfilesSavedByOlderVersionsStillLoad() throws {
+        let json = """
+        {"id":"\(UUID().uuidString)","name":"N","host":"h","port":445,"shareName":"s",
+         "username":"u","saveCredentials":true,"domain":""}
+        """
+        let profile = try JSONDecoder().decode(ServerProfile.self, from: Data(json.utf8))
+        XCTAssertFalse(profile.requiresEncryption)
+    }
+
+    func testEncryptionSettingSurvivesSaving() throws {
+        let profile = ServerProfile(host: "h", shareName: "s", requiresEncryption: true)
+        let copy = try JSONDecoder().decode(ServerProfile.self, from: JSONEncoder().encode(profile))
+        XCTAssertEqual(copy, profile)
+    }
+}
+
+final class OperationFailureTests: XCTestCase {
+    func testDeniedOperationIsNotASignInFailure() {
+        XCTAssertEqual(BrowseFailure(operationError: POSIXError(.EACCES), target: "h").kind, .permissionDenied)
+    }
+
+    func testDroppedConnectionIsNotASignInFailure() {
+        let failure = BrowseFailure(operationError: POSIXError(.ECONNRESET), target: "h")
+        XCTAssertEqual(failure.kind, .connectionLost)
+        XCTAssertTrue(failure.isConnectionProblem)
+    }
+
+    func testItemProblemsAreNotConnectionProblems() {
+        XCTAssertFalse(BrowseFailure(kind: .permissionDenied, target: "h").isConnectionProblem)
+        XCTAssertTrue(BrowseFailure(kind: .passwordRequired, target: "h").suggestsEditingConnection)
+    }
+}
+
+final class TransferSpeedTests: XCTestCase {
+    private let start = Date(timeIntervalSince1970: 1_000)
+
+    private func transfer(_ done: Int64, of total: Int64) -> Transfer {
+        Transfer(
+            fileName: "a", direction: .copy, destinationLabel: "d",
+            transferredBytes: done, totalBytes: total, state: .active, startedAt: start
+        )
+    }
+
+    func testSpeedAndTimeLeft() throws {
+        let row = transfer(10_000_000, of: 40_000_000)
+        XCTAssertEqual(row.bytesPerSecond(at: start.addingTimeInterval(10)), 1_000_000)
+        let text = try XCTUnwrap(row.speedDescription(at: start.addingTimeInterval(10)))
+        XCTAssertTrue(text.hasSuffix("30s left"), text)
+        let slow = try XCTUnwrap(transfer(1_000, of: 7_201_000).speedDescription(at: start.addingTimeInterval(1)))
+        XCTAssertTrue(slow.hasSuffix("2 h 0 min left"), slow)
+    }
+
+    func testNothingIsShownTooEarly() {
+        XCTAssertNil(transfer(10, of: 100).speedDescription(at: start.addingTimeInterval(0.5)))
+        XCTAssertNil(transfer(0, of: 100).speedDescription(at: start.addingTimeInterval(5)))
+    }
+}

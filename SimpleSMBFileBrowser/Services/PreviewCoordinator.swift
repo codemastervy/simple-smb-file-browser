@@ -1,6 +1,35 @@
 import Foundation
 import Observation
 
+/// Names for this app's folders in the temporary directory, and the clean-up of
+/// any left behind.
+enum TemporaryFiles {
+    static let previewPrefix = "preview-"
+    static let transferPrefix = "transfer-"
+
+    /// Removes staged copies from an earlier run that was quit or crashed
+    /// part-way. They are copies of files from a share, so they shouldn't stay.
+    ///
+    /// Only folders older than `age` go: another window may be using a new one.
+    static func removeLeftovers(
+        in directory: URL = FileManager.default.temporaryDirectory,
+        olderThan age: TimeInterval = 24 * 60 * 60,
+        now: Date = Date()
+    ) {
+        let contents = (try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.contentModificationDateKey]
+        )) ?? []
+        for url in contents {
+            let name = url.lastPathComponent
+            guard name.hasPrefix(previewPrefix) || name.hasPrefix(transferPrefix),
+                  let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+                      .contentModificationDate,
+                  now.timeIntervalSince(modified) >= age else { continue }
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+}
+
 /// Prepares a file for QuickLook.
 ///
 /// QuickLook needs a file URL, so a remote file has to land on disk before it
@@ -27,6 +56,9 @@ final class PreviewCoordinator {
 
     private let center: TransferCenter
     private var task: Task<Void, Never>?
+    /// Identifies the preview being prepared, so an earlier one that is still
+    /// winding down can't clear the newer one's progress.
+    private var currentID: UUID?
     /// Temporary files to remove when the preview closes.
     private var scratchDirectories: [URL] = []
 
@@ -59,10 +91,13 @@ final class PreviewCoordinator {
             totalBytes: item.size
         )
 
+        currentID = transferID
         task = Task { @MainActor in
             defer {
-                isPreparing = false
-                preparingItemName = nil
+                if currentID == transferID {
+                    isPreparing = false
+                    preparingItemName = nil
+                }
             }
             do {
                 let url = try await stage(item, using: provider, transferID: transferID)
@@ -71,13 +106,14 @@ final class PreviewCoordinator {
                     return
                 }
                 center.finish(transferID, state: .completed)
+                removeScratch(keeping: url.deletingLastPathComponent())
                 request = Request(item: item, url: url)
             } catch is CancellationError {
                 center.finish(transferID, state: .cancelled)
             } catch {
-                let browseFailure = BrowseFailure(error: error, target: provider.label)
+                let browseFailure = BrowseFailure(operationError: error, target: provider.label)
                 center.finish(transferID, state: .failed(browseFailure))
-                failure = browseFailure
+                if currentID == transferID { failure = browseFailure }
             }
         }
     }
@@ -88,11 +124,23 @@ final class PreviewCoordinator {
         transferID: UUID
     ) async throws -> URL {
         let scratch = FileManager.default.temporaryDirectory
-            .appendingPathComponent("preview-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent(TemporaryFiles.previewPrefix + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         scratchDirectories.append(scratch)
+        // A failed or cancelled preview is never shown, so nothing would remove it.
+        var isStaged = false
+        defer {
+            if !isStaged {
+                try? FileManager.default.removeItem(at: scratch)
+                scratchDirectories.removeAll { $0 == scratch }
+            }
+        }
 
-        let destination = scratch.appendingPathComponent(item.name)
+        // The name comes from the server and QuickLook needs its extension, so
+        // use it only when it can't climb out of the scratch folder.
+        let destination = scratch.appendingPathComponent(
+            BrowsePath.isSafeComponent(item.name) ? item.name : "Preview"
+        )
         FileManager.default.createFile(atPath: destination.path, contents: nil)
         let handle = try FileHandle(forWritingTo: destination)
         defer { try? handle.close() }
@@ -107,12 +155,15 @@ final class PreviewCoordinator {
             written += Int64(chunk.count)
             center.update(transferID, transferred: written, total: item.size)
         }
+        try Task.checkCancellation()
+        isStaged = true
         return destination
     }
 
     func cancel() {
         task?.cancel()
         task = nil
+        currentID = nil
         isPreparing = false
         preparingItemName = nil
     }
@@ -121,10 +172,14 @@ final class PreviewCoordinator {
     func dismiss() {
         cancel()
         request = nil
-        for directory in scratchDirectories {
+        removeScratch()
+    }
+
+    private func removeScratch(keeping kept: URL? = nil) {
+        for directory in scratchDirectories where directory.path != kept?.path {
             try? FileManager.default.removeItem(at: directory)
         }
-        scratchDirectories.removeAll()
+        scratchDirectories.removeAll { $0.path != kept?.path }
     }
 
     func clearFailure() {

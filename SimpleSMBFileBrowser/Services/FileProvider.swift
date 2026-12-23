@@ -37,8 +37,9 @@ protocol FileProviding: Sendable {
 
     func readStream(at path: String) async throws -> AsyncThrowingStream<Data, any Error>
     /// Names already present in a directory, used to avoid clobbering on
-    /// transfer rather than failing.
-    func existingNames(at directory: String) async -> Set<String>
+    /// transfer rather than failing. Throws when the directory can't be read,
+    /// since "nothing there" would be a guess.
+    func existingNames(at directory: String) async throws -> Set<String>
 
     func joining(_ component: String, to directory: String) -> String
 }
@@ -107,9 +108,8 @@ struct SMBFileProvider: FileProviding {
         try await service.readStream(at: path)
     }
 
-    func existingNames(at directory: String) async -> Set<String> {
-        let items = try? await service.listDirectory(at: directory)
-        return Set((items ?? []).map(\.name))
+    func existingNames(at directory: String) async throws -> Set<String> {
+        Set(try await service.listDirectory(at: directory).map(\.name))
     }
 
     func joining(_ component: String, to directory: String) -> String {
@@ -192,11 +192,60 @@ struct DeviceFileProvider: FileProviding {
         }
     }
 
-    func existingNames(at directory: String) async -> Set<String> {
+    func existingNames(at directory: String) async throws -> Set<String> {
         await service.existingNames(inDirectory: directory)
     }
 
     func joining(_ component: String, to directory: String) -> String {
         (directory as NSString).appendingPathComponent(component)
+    }
+}
+
+// MARK: - Picked files
+
+/// Read side for files chosen in the document picker, which can live anywhere on
+/// the device. Wraps `DeviceFileProvider` under its own identity, so an upload to
+/// a device location is still a copy from outside it.
+struct PickedFilesProvider: FileProviding {
+    private let base: DeviceFileProvider
+
+    init(service: DeviceFileService) {
+        base = DeviceFileProvider(service: service, location: .onMyDevice, rootPath: "/")
+    }
+
+    var providerID: String { "picked" }
+    var label: String { base.label }
+    var rootPath: String { base.rootPath }
+    var isRemote: Bool { false }
+
+    func connect() async throws {}
+    func disconnect() async {}
+
+    func list(at path: String, recursive: Bool) async throws -> [FileItem] {
+        try await base.list(at: path, recursive: recursive)
+    }
+    func createDirectory(at path: String) async throws { try await base.createDirectory(at: path) }
+    func delete(_ item: FileItem) async throws { try await base.delete(item) }
+    func rename(_ item: FileItem, to newName: String) async throws { try await base.rename(item, to: newName) }
+    func move(from source: String, to destination: String) async throws {
+        try await base.move(from: source, to: destination)
+    }
+    func copy(from source: String, to destination: String, progress: TransferProgress?) async throws {
+        try await base.copy(from: source, to: destination, progress: progress)
+    }
+    func export(from path: String, to localURL: URL, progress: TransferProgress?) async throws {
+        try await base.export(from: path, to: localURL, progress: progress)
+    }
+    func importItem(from localURL: URL, to path: String, progress: TransferProgress?) async throws {
+        try await base.importItem(from: localURL, to: path, progress: progress)
+    }
+    func readStream(at path: String) async throws -> AsyncThrowingStream<Data, any Error> {
+        try await base.readStream(at: path)
+    }
+    func existingNames(at directory: String) async throws -> Set<String> {
+        try await base.existingNames(at: directory)
+    }
+    func joining(_ component: String, to directory: String) -> String {
+        base.joining(component, to: directory)
     }
 }

@@ -35,6 +35,10 @@ final class TransferCenter {
     /// How many finished transfers are kept for the history list.
     var historyLimit: Int = 50
 
+    /// Goes up on every "Cancel All", so a batch that is still working through
+    /// its list knows to stop instead of starting the next file.
+    private(set) var cancelAllCount = 0
+
     var active: [Transfer] { transfers.filter { !$0.state.isFinished } }
     var recent: [Transfer] { transfers.filter(\.state.isFinished) }
     var hasActivity: Bool { !transfers.isEmpty }
@@ -68,7 +72,9 @@ final class TransferCenter {
     }
 
     func update(_ id: UUID, transferred: Int64, total: Int64) {
-        guard let index = transfers.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = transfers.firstIndex(where: { $0.id == id }),
+              // Progress hops to the main actor, so it can land after the finish.
+              !transfers[index].state.isFinished else { return }
         transfers[index].transferredBytes = transferred
         if total > 0 { transfers[index].totalBytes = total }
     }
@@ -98,6 +104,7 @@ final class TransferCenter {
     }
 
     func cancelAll() {
+        cancelAllCount += 1
         for transfer in active { requestCancel(transfer.id) }
     }
 

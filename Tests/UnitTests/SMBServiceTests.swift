@@ -395,3 +395,92 @@ final class SMBServiceTests: XCTestCase {
         XCTAssertEqual(client.connectCallCount, 1)
     }
 }
+
+/// Sessions that overlap, drop, or can't start.
+final class SMBSessionTests: XCTestCase {
+    private func makeService(
+        _ client: MockSMBClient, profile: ServerProfile = .fixture(), password: String? = "pw"
+    ) -> SMBService {
+        SMBService(profile: profile, password: password, factory: MockSMBClientFactory(client: client))
+    }
+
+    func testCallersThatOverlapShareOneConnection() async throws {
+        let client = MockSMBClient()
+        client.connectDelay = .milliseconds(50)
+        let service = makeService(client)
+
+        async let first: Void = service.connect()
+        async let second = service.listDirectory(at: "/")
+        _ = try await (first, second)
+
+        XCTAssertEqual(client.connectCallCount, 1)
+    }
+
+    func testDisconnectWhileConnectingDoesNotLeaveASessionOpen() async throws {
+        let client = MockSMBClient()
+        client.connectDelay = .milliseconds(100)
+        let service = makeService(client)
+
+        let attempt = Task { try await service.connect() }
+        try await Task.sleep(for: .milliseconds(30))
+        await service.disconnect()
+
+        let result = await attempt.result
+        XCTAssertThrowsError(try result.get()) {
+            XCTAssertEqual(($0 as? BrowseFailure)?.kind, .cancelled)
+        }
+        let isConnected = await service.isConnected
+        XCTAssertFalse(isConnected)
+        XCTAssertEqual(client.disconnectCallCount, 1)
+    }
+
+    func testListingReconnectsAfterADroppedConnection() async throws {
+        let client = MockSMBClient()
+        client.directoryListing = [.fixture(path: "/a.txt")]
+        let service = makeService(client)
+        try await service.connect()
+        client.oneTimeOperationError = POSIXError(.ECONNRESET)
+
+        let items = try await service.listDirectory(at: "/")
+
+        XCTAssertEqual(items.count, 1)
+        XCTAssertEqual(client.connectCallCount, 2)
+    }
+
+    func testChangesAreNotRepeatedAfterADroppedConnection() async throws {
+        let client = MockSMBClient()
+        let service = makeService(client)
+        try await service.connect()
+        client.oneTimeOperationError = POSIXError(.ECONNRESET)
+
+        do {
+            try await service.move(from: "/a", to: "/b")
+            XCTFail("Expected a failure")
+        } catch let failure as BrowseFailure {
+            XCTAssertEqual(failure.kind, .connectionLost)
+        }
+        XCTAssertEqual(client.moves.count, 1)
+        let isConnected = await service.isConnected
+        XCTAssertFalse(isConnected, "The dead session must be dropped so the next call reconnects")
+    }
+
+    func testUnsavedPasswordIsAskedForInsteadOfSendingAnEmptyOne() async {
+        let client = MockSMBClient()
+        let service = makeService(client, profile: .fixture(saveCredentials: false), password: nil)
+        do {
+            try await service.connect()
+            XCTFail("Expected a failure")
+        } catch {
+            XCTAssertEqual((error as? BrowseFailure)?.kind, .passwordRequired)
+        }
+        XCTAssertEqual(client.connectCallCount, 0)
+    }
+
+    func testDiscoverSharesNeedsNoShareName() async throws {
+        let client = MockSMBClient()
+        client.shares = ["Media", "Backups"]
+        let shares = try await makeService(client, profile: .fixture(share: "")).discoverShares()
+        XCTAssertEqual(shares, ["Backups", "Media"])
+        XCTAssertEqual(client.connectCallCount, 0)
+    }
+}

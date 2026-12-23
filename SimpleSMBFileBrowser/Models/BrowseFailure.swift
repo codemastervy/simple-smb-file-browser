@@ -14,6 +14,10 @@ struct BrowseFailure: Equatable, Sendable, Identifiable, Error {
         case hostUnreachable
         case connectionRefused
         case authenticationFailed
+        /// The profile doesn't store its password and none has been typed yet.
+        case passwordRequired
+        /// An established session went away part-way through.
+        case connectionLost
         case shareNotFound
         case permissionDenied
         case notFound
@@ -21,6 +25,8 @@ struct BrowseFailure: Equatable, Sendable, Identifiable, Error {
         case directoryNotEmpty
         case outOfSpace
         case invalidConfiguration
+        case invalidName
+        case destinationInsideSource
         case cancelled
         case other
     }
@@ -58,6 +64,36 @@ extension BrowseFailure {
             target: target,
             underlyingDescription: mapped.underlyingDescription
         )
+    }
+
+    /// Translates an error from an operation on a session that already signed in.
+    ///
+    /// The same `errno` means something different before and after sign-in. Once
+    /// the session is up, EACCES is "you can't touch this file" rather than a
+    /// rejected password, and a reset is a dropped connection.
+    init(operationError error: any Error, target: String) {
+        let mapped = BrowseFailure(error: error, target: target)
+        let kind: Kind
+        if Self.isConnectionLoss(error) {
+            kind = .connectionLost
+        } else if mapped.kind == .authenticationFailed, !(error is BrowseFailure) {
+            kind = .permissionDenied
+        } else {
+            kind = mapped.kind
+        }
+        self.init(kind: kind, target: mapped.target, underlyingDescription: mapped.underlyingDescription)
+    }
+
+    /// Whether `error` means the transport is gone, so the session behind it is
+    /// useless and has to be rebuilt.
+    static func isConnectionLoss(_ error: any Error) -> Bool {
+        let nsError = error as NSError
+        guard error is POSIXError || nsError.domain == NSPOSIXErrorDomain,
+              let code = POSIXErrorCode(rawValue: Int32(nsError.code)) else { return false }
+        switch code {
+        case .ENOTCONN, .ECONNRESET, .ECONNABORTED, .EPIPE, .ENETRESET: return true
+        default: return false
+        }
     }
 
     /// Translates an error thrown by AMSMB2 (or Foundation) into a failure.
@@ -153,6 +189,8 @@ extension BrowseFailure {
         case .hostUnreachable: return "Server Unreachable"
         case .connectionRefused: return "Connection Refused"
         case .authenticationFailed: return "Sign-In Failed"
+        case .passwordRequired: return "Password Needed"
+        case .connectionLost: return "Connection Lost"
         case .shareNotFound: return "Share Not Found"
         case .permissionDenied: return "Permission Denied"
         case .notFound: return "Not Found"
@@ -160,6 +198,8 @@ extension BrowseFailure {
         case .directoryNotEmpty: return "Folder Not Empty"
         case .outOfSpace: return "Out of Space"
         case .invalidConfiguration: return "Invalid Connection Details"
+        case .invalidName: return "Name Not Allowed"
+        case .destinationInsideSource: return "Can't Copy a Folder Into Itself"
         case .cancelled: return "Cancelled"
         case .other: return "Couldn't Connect"
         }
@@ -178,6 +218,10 @@ extension BrowseFailure {
             return "\(label) refused the connection. File sharing may be turned off, or SMB may be listening on a different port."
         case .authenticationFailed:
             return "\(label) rejected the username or password. Check your credentials and try again."
+        case .passwordRequired:
+            return "The password for \(label) isn't saved on this device. Enter it to connect. It's kept only until you close the app."
+        case .connectionLost:
+            return "The connection to \(label) dropped. Check that the server is still on and that your network or VPN is up, then retry."
         case .shareNotFound:
             return "\(label) is reachable, but the share couldn't be opened. Check the share name."
         case .permissionDenied:
@@ -192,6 +236,10 @@ extension BrowseFailure {
             return "There isn't enough free space on \(label)."
         case .invalidConfiguration:
             return "The connection details for \(label) aren't valid. Check the host, port, and share name."
+        case .invalidName:
+            return underlyingDescription ?? "That name can't be used. Choose a different one."
+        case .destinationInsideSource:
+            return "Choose a destination outside the folder you're copying or moving."
         case .cancelled:
             return "The operation was cancelled."
         case .other:
@@ -202,12 +250,14 @@ extension BrowseFailure {
 
     var symbolName: String {
         switch kind {
-        case .timedOut, .hostUnreachable: return "wifi.exclamationmark"
+        case .timedOut, .hostUnreachable, .connectionLost: return "wifi.exclamationmark"
         case .connectionRefused: return "bolt.horizontal.circle"
         case .authenticationFailed: return "person.crop.circle.badge.exclamationmark"
+        case .passwordRequired: return "key"
+        case .invalidName: return "character.cursor.ibeam"
         case .shareNotFound, .notFound: return "questionmark.folder"
         case .permissionDenied: return "lock.fill"
-        case .alreadyExists, .directoryNotEmpty: return "exclamationmark.triangle"
+        case .alreadyExists, .directoryNotEmpty, .destinationInsideSource: return "exclamationmark.triangle"
         case .outOfSpace: return "externaldrive.badge.exclamationmark"
         case .invalidConfiguration: return "gearshape.badge.xmark"
         case .cancelled: return "xmark.circle"
@@ -219,9 +269,23 @@ extension BrowseFailure {
     /// the failure modal emphasises.
     var suggestsEditingConnection: Bool {
         switch kind {
-        case .authenticationFailed, .shareNotFound, .invalidConfiguration, .connectionRefused:
+        case .authenticationFailed, .passwordRequired, .shareNotFound, .invalidConfiguration, .connectionRefused:
             return true
         default:
+            return false
+        }
+    }
+
+    /// Whether this is about reaching or signing in to the server, which gets the
+    /// full-screen modal. A refused rename or a full disk doesn't: there is
+    /// nothing to reconnect, and retrying would lose the user's place.
+    var isConnectionProblem: Bool {
+        switch kind {
+        case .timedOut, .hostUnreachable, .connectionRefused, .authenticationFailed,
+             .passwordRequired, .connectionLost, .shareNotFound, .invalidConfiguration, .other:
+            return true
+        case .permissionDenied, .notFound, .alreadyExists, .directoryNotEmpty, .outOfSpace,
+             .invalidName, .destinationInsideSource, .cancelled:
             return false
         }
     }
@@ -229,7 +293,7 @@ extension BrowseFailure {
     /// Whether a VPN/tunnel recovery app is a plausible fix.
     var suggestsRecoveryApp: Bool {
         switch kind {
-        case .timedOut, .hostUnreachable, .connectionRefused: return true
+        case .timedOut, .hostUnreachable, .connectionRefused, .connectionLost: return true
         default: return false
         }
     }

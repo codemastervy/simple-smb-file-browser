@@ -264,3 +264,161 @@ final class TransferCenterTests: XCTestCase {
         XCTAssertEqual(center.overallFraction, 0.5)
     }
 }
+
+@MainActor
+final class KeychainRefusalTests: XCTestCase {
+    private struct Refused: Error {}
+
+    func testFailedSaveLeavesTheListAlone() {
+        let credentials = InMemoryCredentialStore()
+        let store = ServerStore(defaults: makeDefaults(), credentials: credentials)
+        credentials.errorToThrow = Refused()
+
+        XCTAssertThrowsError(try store.save(.fixture(), password: "pw"))
+
+        XCTAssertTrue(store.isEmpty)
+    }
+
+    func testFailedRemoveKeepsTheServerListed() throws {
+        let credentials = InMemoryCredentialStore()
+        let store = ServerStore(defaults: makeDefaults(), credentials: credentials)
+        let profile = ServerProfile.fixture()
+        try store.save(profile, password: "pw")
+        credentials.errorToThrow = Refused()
+
+        XCTAssertThrowsError(try store.remove(id: profile.id))
+
+        XCTAssertEqual(store.profiles.count, 1)
+    }
+
+    func testEmptyPasswordRemovesTheSavedOne() throws {
+        let store = ServerStore(defaults: makeDefaults(), credentials: InMemoryCredentialStore())
+        let profile = ServerProfile.fixture()
+        try store.save(profile, password: "pw")
+        try store.save(profile, password: "")
+        XCTAssertNil(store.password(for: profile))
+    }
+}
+
+@MainActor
+final class AppModelTests: XCTestCase {
+    private func makeModel(_ client: MockSMBClient) -> AppModel {
+        let defaults = makeDefaults()
+        return AppModel(
+            preferences: AppPreferences(defaults: defaults),
+            servers: ServerStore(defaults: defaults, credentials: InMemoryCredentialStore()),
+            clientFactory: MockSMBClientFactory(client: client)
+        )
+    }
+
+    func testUnsavedPasswordWorksForTheSession() async {
+        let model = makeModel(MockSMBClient())
+        let profile = ServerProfile.fixture(saveCredentials: false)
+
+        await model.saveServer(profile, password: "typed", makeDefault: false)
+
+        XCTAssertTrue(model.connectionState(for: profile.id).isConnected)
+        XCTAssertEqual(model.password(for: profile), "typed")
+        XCTAssertNil(model.servers.password(for: profile), "It must not reach the store")
+    }
+
+    func testRemovingAServerForgetsItsSessionPassword() async {
+        let model = makeModel(MockSMBClient())
+        let profile = ServerProfile.fixture(saveCredentials: false)
+        await model.saveServer(profile, password: "typed", makeDefault: false)
+        await model.removeServer(id: profile.id)
+        XCTAssertNil(model.password(for: profile))
+        XCTAssertTrue(model.servers.isEmpty)
+    }
+}
+
+@MainActor
+final class FileBrowserViewModelTests: XCTestCase {
+    private func makeBrowser(_ client: MockSMBClient) -> FileBrowserViewModel {
+        let profile = ServerProfile.fixture()
+        let service = SMBService(profile: profile, password: "pw", factory: MockSMBClientFactory(client: client))
+        return FileBrowserViewModel(
+            provider: SMBFileProvider(service: service, label: "NAS", profileID: profile.id),
+            location: .server(profile.id),
+            preferences: AppPreferences(defaults: makeDefaults())
+        )
+    }
+
+    func testSelectionNeverIncludesItemsHiddenByASearch() async {
+        let client = MockSMBClient()
+        client.directoryListing = [.fixture(path: "/keep.txt"), .fixture(path: "/other.txt")]
+        let browser = makeBrowser(client)
+        await browser.load()
+
+        browser.toggleSelectAll()
+        XCTAssertEqual(browser.selectedItems.count, 2)
+        browser.searchText = "other"
+
+        XCTAssertEqual(browser.selectedItems.map(\.name), ["other.txt"])
+    }
+
+    func testToggleSelectAll() async {
+        let client = MockSMBClient()
+        client.directoryListing = [.fixture(path: "/a.txt"), .fixture(path: "/.hidden")]
+        let browser = makeBrowser(client)
+        await browser.load()
+
+        browser.toggleSelectAll()
+        XCTAssertEqual(browser.selection, ["/a.txt"], "Hidden files aren't shown, so aren't selected")
+        XCTAssertTrue(browser.isEverythingSelected)
+        browser.toggleSelectAll()
+        XCTAssertTrue(browser.selection.isEmpty)
+    }
+
+    func testNamesWithSeparatorsNeverReachTheServer() async {
+        let client = MockSMBClient()
+        let browser = makeBrowser(client)
+
+        await browser.createFolder(named: "../up")
+        await browser.rename(.fixture(path: "/a.txt"), to: "x\\y")
+
+        XCTAssertEqual(browser.failure?.kind, .invalidName)
+        XCTAssertTrue(client.createdDirectories.isEmpty)
+        XCTAssertTrue(client.moves.isEmpty)
+    }
+
+    func testFailedChangeStillRefreshesTheListing() async {
+        let client = MockSMBClient()
+        let browser = makeBrowser(client)
+        await browser.load()
+        client.directoryListing = [.fixture(path: "/left.txt")]
+        client.oneTimeOperationError = POSIXError(.EACCES)
+
+        await browser.delete([.fixture(path: "/locked.txt")])
+
+        XCTAssertEqual(browser.failure?.kind, .permissionDenied)
+        XCTAssertEqual(browser.items.map(\.name), ["left.txt"])
+    }
+
+    func testOnlyTheLastKeystrokeSearches() async {
+        let client = MockSMBClient()
+        let browser = makeBrowser(client)
+        async let first: Void = browser.searchModeChanged(after: .milliseconds(60))
+        async let second: Void = browser.searchModeChanged(after: .milliseconds(60))
+        _ = await (first, second)
+        XCTAssertEqual(client.listedPaths.count, 1)
+    }
+}
+
+final class TemporaryFilesTests: XCTestCase {
+    func testOnlyOldStagedCopiesAreRemoved() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("tmp-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        for name in ["preview-1", "transfer-1", "someone-elses"] {
+            try FileManager.default.createDirectory(
+                at: root.appendingPathComponent(name), withIntermediateDirectories: true
+            )
+        }
+
+        TemporaryFiles.removeLeftovers(in: root)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path).count, 3)
+
+        TemporaryFiles.removeLeftovers(in: root, now: Date().addingTimeInterval(2 * 24 * 60 * 60))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["someone-elses"])
+    }
+}

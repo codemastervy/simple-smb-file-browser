@@ -32,6 +32,7 @@ final class FileBrowserViewModel {
 
     private let preferences: AppPreferences
     private var loadTask: Task<Void, Never>?
+    private var loadID = UUID()
 
     init(
         provider: any FileProviding,
@@ -63,7 +64,19 @@ final class FileBrowserViewModel {
     }
 
     var selectedItems: [FileItem] {
-        items.filter { selection.contains($0.id) }
+        // Only what is on screen. A search can hide something selected earlier,
+        // and "Delete" must not reach items the user can't see.
+        displayedItems.filter { selection.contains($0.id) }
+    }
+
+    var isEverythingSelected: Bool {
+        let shown = displayedItems
+        return !shown.isEmpty && shown.allSatisfy { selection.contains($0.id) }
+    }
+
+    /// Selects everything on screen, or clears the selection if it already is.
+    func toggleSelectAll() {
+        selection = isEverythingSelected ? [] : Set(displayedItems.map(\.id))
     }
 
     var isAtRoot: Bool { path == provider.rootPath }
@@ -96,9 +109,13 @@ final class FileBrowserViewModel {
 
     func load() async {
         loadTask?.cancel()
+        let id = UUID()
+        loadID = id
+        isLoading = true
         let task = Task { @MainActor in
-            isLoading = true
-            defer { isLoading = false }
+            // A load that was replaced must not switch off the spinner of the
+            // one that replaced it.
+            defer { if loadID == id { isLoading = false } }
             do {
                 try await provider.connect()
                 let query = searchText.trimmingCharacters(in: .whitespaces)
@@ -106,6 +123,7 @@ final class FileBrowserViewModel {
                 let loaded = try await provider.list(at: path, recursive: recursive)
                 guard !Task.isCancelled else { return }
                 items = loaded
+                selection.formIntersection(loaded.map(\.id))
                 failure = nil
             } catch is CancellationError {
                 // Superseded by a newer load; leave existing items in place.
@@ -153,15 +171,26 @@ final class FileBrowserViewModel {
 
     /// Re-runs the listing when the recursive-search toggle changes, since
     /// recursion happens provider-side rather than in `displayedItems`.
-    func searchModeChanged() async {
+    ///
+    /// `delay` lets typing settle first. A recursive listing walks the whole
+    /// tree, and one per keystroke is a lot to ask of a NAS.
+    func searchModeChanged(after delay: Duration = .zero) async {
+        searchChange += 1
+        let change = searchChange
+        if delay > .zero {
+            try? await Task.sleep(for: delay)
+            guard change == searchChange else { return }
+        }
         await load()
     }
+
+    private var searchChange = 0
 
     // MARK: - Operations
 
     func createFolder(named name: String) async {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, accepts(trimmed) else { return }
         await perform {
             let target = self.provider.joining(trimmed, to: self.path)
             try await self.provider.createDirectory(at: target)
@@ -170,10 +199,19 @@ final class FileBrowserViewModel {
 
     func rename(_ item: FileItem, to newName: String) async {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != item.name else { return }
+        guard !trimmed.isEmpty, trimmed != item.name, accepts(trimmed) else { return }
         await perform {
             try await self.provider.rename(item, to: trimmed)
         }
+    }
+
+    /// Records a failure and returns false when `name` can't be used here.
+    private func accepts(_ name: String) -> Bool {
+        guard let problem = BrowsePath.validationError(forNewName: name, onShare: provider.isRemote) else {
+            return true
+        }
+        failure = BrowseFailure(kind: .invalidName, target: provider.label, underlyingDescription: problem)
+        return false
     }
 
     func delete(_ itemsToDelete: [FileItem]) async {
@@ -210,7 +248,11 @@ final class FileBrowserViewModel {
             try await body()
             await load()
         } catch {
-            failure = BrowseFailure(error: error, target: provider.label)
+            let problem = BrowseFailure(error: error, target: provider.label)
+            // Part of the work may have been done, so the listing is out of date
+            // either way. Loading clears `failure`, so set it afterwards.
+            if problem.kind != .cancelled, problem.kind != .connectionLost { await load() }
+            failure = problem
         }
     }
 }

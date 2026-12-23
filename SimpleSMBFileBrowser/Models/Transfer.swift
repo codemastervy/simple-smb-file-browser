@@ -89,6 +89,29 @@ struct Transfer: Identifiable, Equatable, Sendable {
         return min(1, Double(transferredBytes) / Double(totalBytes))
     }
 
+    /// Average speed so far in bytes per second. Nil until there is enough to
+    /// go on, so the first tick doesn't show a wild number.
+    func bytesPerSecond(at now: Date = Date()) -> Double? {
+        let elapsed = (finishedAt ?? now).timeIntervalSince(startedAt)
+        guard elapsed >= 1, transferredBytes > 0 else { return nil }
+        return Double(transferredBytes) / elapsed
+    }
+
+    /// "12 MB/s, 40s left", or nil when it can't be worked out yet.
+    func speedDescription(at now: Date = Date()) -> String? {
+        guard state == .active, let speed = bytesPerSecond(at: now) else { return nil }
+        let rate = ByteCountFormatter.string(fromByteCount: Int64(speed), countStyle: .file) + "/s"
+        guard totalBytes > transferredBytes else { return rate }
+        let seconds = Int((Double(totalBytes - transferredBytes) / speed).rounded(.up))
+        let left: String
+        switch seconds {
+        case ..<60: left = "\(seconds)s"
+        case ..<3600: left = "\((seconds + 59) / 60) min"
+        default: left = "\(seconds / 3600) h \(seconds % 3600 / 60) min"
+        }
+        return "\(rate), \(left) left"
+    }
+
     var progressDescription: String {
         let done = ByteCountFormatter.string(fromByteCount: transferredBytes, countStyle: .file)
         guard totalBytes > 0 else { return done }

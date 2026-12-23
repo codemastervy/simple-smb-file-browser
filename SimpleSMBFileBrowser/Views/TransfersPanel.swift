@@ -123,7 +123,9 @@ struct TransferRow: View {
         case .failed(let failure):
             return failure.message
         case .active, .waiting:
-            return "\(transfer.direction.title) to \(transfer.destinationLabel) · \(transfer.progressDescription)"
+            return ["\(transfer.direction.title) to \(transfer.destinationLabel)", transfer.progressDescription, transfer.speedDescription()]
+                .compactMap { $0 }
+                .joined(separator: " · ")
         case .completed, .cancelled:
             return "\(transfer.state.title) · \(transfer.destinationLabel)"
         }
