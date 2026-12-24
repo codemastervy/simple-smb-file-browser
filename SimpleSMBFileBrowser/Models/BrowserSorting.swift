@@ -50,21 +50,28 @@ extension Array where Element == FileItem {
         let ascending = option.direction == .ascending
         return sorted { lhs, rhs in
             if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
-            let ordered: Bool
+            // Compare, don't negate. `!(a < b)` is true for equal items, which
+            // isn't a valid ordering and leaves ties in a random order.
+            let byName = lhs.name.localizedStandardCompare(rhs.name)
+            let order: ComparisonResult
             switch option.field {
             case .name:
-                ordered = lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+                order = byName
             case .dateModified:
-                ordered = (lhs.modifiedDate ?? .distantPast) < (rhs.modifiedDate ?? .distantPast)
+                order = Self.compare(lhs.modifiedDate ?? .distantPast, rhs.modifiedDate ?? .distantPast)
             case .size:
-                ordered = lhs.size < rhs.size
+                order = Self.compare(lhs.size, rhs.size)
             case .type:
-                let l = lhs.fileExtension, r = rhs.fileExtension
-                ordered = l == r
-                    ? lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-                    : l.localizedStandardCompare(r) == .orderedAscending
+                order = lhs.fileExtension.localizedStandardCompare(rhs.fileExtension)
             }
-            return ascending ? ordered : !ordered
+            guard order != .orderedSame else {
+                return byName == .orderedSame ? lhs.path < rhs.path : byName == .orderedAscending
+            }
+            return order == (ascending ? .orderedAscending : .orderedDescending)
         }
+    }
+
+    private static func compare<Value: Comparable>(_ lhs: Value, _ rhs: Value) -> ComparisonResult {
+        lhs == rhs ? .orderedSame : (lhs < rhs ? .orderedAscending : .orderedDescending)
     }
 }

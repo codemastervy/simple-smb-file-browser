@@ -51,7 +51,7 @@ struct AMSMB2ClientFactory: SMBClientFactory {
             throw BrowseFailure(kind: .invalidConfiguration, target: profile.host)
         }
         manager.timeout = timeout
-        return AMSMB2Client(manager: manager, shareName: profile.shareName)
+        return AMSMB2Client(manager: manager, shareName: profile.shareName, encrypted: profile.requiresEncryption)
     }
 }
 
@@ -63,16 +63,18 @@ struct AMSMB2ClientFactory: SMBClientFactory {
 actor AMSMB2Client: SMBClient {
     private let manager: SMB2Manager
     private let shareName: String
+    private let encrypted: Bool
     private var isConnected = false
 
-    init(manager: SMB2Manager, shareName: String) {
+    init(manager: SMB2Manager, shareName: String, encrypted: Bool = false) {
         self.manager = manager
         self.shareName = shareName
+        self.encrypted = encrypted
     }
 
     func connect() async throws {
         guard !isConnected else { return }
-        try await manager.connectShare(name: shareName)
+        try await manager.connectShare(name: shareName, encrypted: encrypted)
         isConnected = true
     }
 

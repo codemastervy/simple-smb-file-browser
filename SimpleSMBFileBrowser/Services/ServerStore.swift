@@ -71,31 +71,32 @@ final class ServerStore {
     // MARK: - Mutations
 
     /// Adds a new profile, or replaces an existing one with the same id.
-    /// Passing a password of `nil` leaves any stored password untouched.
+    /// Passing a password of `nil` leaves any stored password untouched, and an
+    /// empty one removes it, which is how a server goes back to guest access.
+    ///
+    /// The Keychain goes first. If it refuses, nothing else has changed, rather
+    /// than the list on screen differing from the one on disk.
     func save(_ profile: ServerProfile, password: String?, makeDefault: Bool = false) throws {
+        if !profile.saveCredentials || password?.isEmpty == true {
+            // Toggling "Save credentials" off must actively clear the secret,
+            // not just stop writing new ones.
+            try credentials.removePassword(for: profile.id)
+        } else if let password {
+            try credentials.setPassword(password, for: profile.id)
+        }
+
         if let index = profiles.firstIndex(where: { $0.id == profile.id }) {
             profiles[index] = profile
         } else {
             profiles.append(profile)
         }
-
-        if profile.saveCredentials {
-            if let password, !password.isEmpty {
-                try credentials.setPassword(password, for: profile.id)
-            }
-        } else {
-            // Toggling "Save credentials" off must actively clear the secret,
-            // not just stop writing new ones.
-            try credentials.removePassword(for: profile.id)
-        }
-
         persistProfiles()
         if makeDefault { setDefault(profile.id) }
     }
 
     func remove(id: UUID) throws {
-        profiles.removeAll { $0.id == id }
         try credentials.removePassword(for: id)
+        profiles.removeAll { $0.id == id }
         persistProfiles()
         if defaultServerID == id {
             defaultServerID = nil

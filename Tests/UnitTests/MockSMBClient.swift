@@ -12,6 +12,13 @@ final class MockSMBClient: SMBClient, @unchecked Sendable {
     /// Thrown by every browsing/mutating call when set.
     var operationError: (any Error)?
 
+    /// Thrown by the next operation only, e.g. a dropped connection.
+    var oneTimeOperationError: (any Error)?
+    /// Listings for specific folders; anything else returns `directoryListing`.
+    var listings: [String: [FileItem]] = [:]
+    /// How long `connect()` takes, to let two callers overlap.
+    var connectDelay: Duration = .zero
+
     var directoryListing: [FileItem] = []
     var shares: [String] = []
     var streamChunks: [Data] = []
@@ -35,6 +42,7 @@ final class MockSMBClient: SMBClient, @unchecked Sendable {
 
     func connect() async throws {
         connectCallCount += 1
+        if connectDelay > .zero { try await Task.sleep(for: connectDelay) }
         if let connectError { throw connectError }
     }
 
@@ -43,18 +51,18 @@ final class MockSMBClient: SMBClient, @unchecked Sendable {
     }
 
     func listShares() async throws -> [String] {
-        if let operationError { throw operationError }
+        try throwIfNeeded()
         return shares
     }
 
     func listDirectory(at path: String, recursive: Bool) async throws -> [FileItem] {
         listedPaths.append(path)
-        if let operationError { throw operationError }
-        return directoryListing
+        try throwIfNeeded()
+        return listings[path] ?? directoryListing
     }
 
     func attributes(at path: String) async throws -> FileItem {
-        if let operationError { throw operationError }
+        try throwIfNeeded()
         guard let match = directoryListing.first(where: { $0.path == path }) else {
             throw POSIXError(.ENOENT)
         }
@@ -63,39 +71,39 @@ final class MockSMBClient: SMBClient, @unchecked Sendable {
 
     func createDirectory(at path: String) async throws {
         createdDirectories.append(path)
-        if let operationError { throw operationError }
+        try throwIfNeeded()
     }
 
     func removeFile(at path: String) async throws {
         removedFiles.append(path)
-        if let operationError { throw operationError }
+        try throwIfNeeded()
     }
 
     func removeDirectory(at path: String, recursive: Bool) async throws {
         removedDirectories.append((path, recursive))
-        if let operationError { throw operationError }
+        try throwIfNeeded()
     }
 
     func move(from source: String, to destination: String) async throws {
         moves.append((source, destination))
-        if let operationError { throw operationError }
+        try throwIfNeeded()
     }
 
     func copy(from source: String, to destination: String, recursive: Bool, progress: TransferProgress?) async throws {
         copies.append((source, destination))
-        if let operationError { throw operationError }
+        try throwIfNeeded()
         reportProgress(progress)
     }
 
     func upload(from localURL: URL, to path: String, progress: TransferProgress?) async throws {
         uploads.append((localURL, path))
-        if let operationError { throw operationError }
+        try throwIfNeeded()
         reportProgress(progress)
     }
 
     func download(from path: String, to localURL: URL, progress: TransferProgress?) async throws {
         downloads.append((path, localURL))
-        if let operationError { throw operationError }
+        try throwIfNeeded()
         reportProgress(progress)
         // Produce a real file so callers that read it back behave normally.
         FileManager.default.createFile(
@@ -115,6 +123,14 @@ final class MockSMBClient: SMBClient, @unchecked Sendable {
             for chunk in chunks { continuation.yield(chunk) }
             continuation.finish()
         }
+    }
+
+    private func throwIfNeeded() throws {
+        if let error = oneTimeOperationError {
+            oneTimeOperationError = nil
+            throw error
+        }
+        if let operationError { throw operationError }
     }
 
     private func reportProgress(_ progress: TransferProgress?) {

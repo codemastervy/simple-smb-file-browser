@@ -91,10 +91,7 @@ struct DestinationPickerView: View {
                     let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
                     newFolderName = ""
                     guard !name.isEmpty else { return }
-                    Task {
-                        try? await provider.createDirectory(at: provider.joining(name, to: path))
-                        await load()
-                    }
+                    Task { await createFolder(named: name) }
                 }
             }
             .alert(
@@ -122,6 +119,19 @@ struct DestinationPickerView: View {
             directories = contents.filter(\.isDirectory).sorted(by: SortOption.default)
         } catch {
             directories = []
+            failure = BrowseFailure(error: error, target: provider.label)
+        }
+    }
+
+    private func createFolder(named name: String) async {
+        if let problem = BrowsePath.validationError(forNewName: name, onShare: provider.isRemote) {
+            failure = BrowseFailure(kind: .invalidName, target: provider.label, underlyingDescription: problem)
+            return
+        }
+        do {
+            try await provider.createDirectory(at: provider.joining(name, to: path))
+            await load()
+        } catch {
             failure = BrowseFailure(error: error, target: provider.label)
         }
     }

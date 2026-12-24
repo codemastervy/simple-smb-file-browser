@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    name: Build and unit tests (macOS)
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -project SimpleSMBFileBrowser.xcodeproj \
+            -scheme SimpleSMBFileBrowser \
+            -destination 'platform=macOS,arch=arm64' \
+            -only-testing:SimpleSMBFileBrowserTests \
+            2>&1 | tee build.log | grep -E "error:|warning: unre|Test Suite|Executed|failed|\*\* " || { tail -60 build.log; exit 1; }
+
+  ios:
+    name: Build (iOS Simulator)
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project SimpleSMBFileBrowser.xcodeproj \
+            -scheme SimpleSMBFileBrowser \
+            -destination 'generic/platform=iOS Simulator' \
+            2>&1 | tee build.log | grep -E "error:|\*\* " || { tail -60 build.log; exit 1; }

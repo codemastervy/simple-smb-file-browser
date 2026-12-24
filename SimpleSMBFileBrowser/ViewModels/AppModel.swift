@@ -44,6 +44,9 @@ final class AppModel {
 
     private var browsers: [String: FileBrowserViewModel] = [:]
     private var services: [UUID: SMBService] = [:]
+    /// Passwords for servers that don't save theirs. Memory only, gone when the
+    /// app closes.
+    private var sessionPasswords: [UUID: String] = [:]
 
     // Defaults are nil rather than constructed inline: default-argument
     // expressions are evaluated in a nonisolated context, and these types are
@@ -69,6 +72,7 @@ final class AppModel {
     /// Auto-connects to the saved default server, silently, so the app opens
     /// straight into the browser rather than an onboarding screen.
     func performLaunchConnect() async {
+        TemporaryFiles.removeLeftovers()
         guard let profile = servers.launchServer else { return }
         selectedLocation = .server(profile.id)
         await connect(to: profile.id)
@@ -113,6 +117,7 @@ final class AppModel {
             }
             return
         }
+        await services[id]?.disconnect()
         services[id] = nil
         browsers[BrowserLocation.server(id).id] = nil
         await connect(to: id)
@@ -121,11 +126,16 @@ final class AppModel {
         }
     }
 
+    /// The saved password, or the one typed earlier in this session.
+    func password(for profile: ServerProfile) -> String? {
+        servers.password(for: profile) ?? sessionPasswords[profile.id]
+    }
+
     private func service(for profile: ServerProfile) -> SMBService {
         if let existing = services[profile.id] { return existing }
         let service = SMBService(
             profile: profile,
-            password: servers.password(for: profile),
+            password: password(for: profile),
             factory: clientFactory
         )
         services[profile.id] = service
@@ -197,10 +207,14 @@ final class AppModel {
 
     // MARK: - Server management
 
+    /// `password` is always what the user typed. Whether it goes to the Keychain
+    /// or stays in memory follows from the profile.
     func saveServer(_ profile: ServerProfile, password: String?, makeDefault: Bool) async {
         do {
             try servers.save(profile, password: password, makeDefault: makeDefault)
+            sessionPasswords[profile.id] = profile.saveCredentials ? nil : password
             // Drop cached state so the next connect picks up new credentials.
+            await services[profile.id]?.disconnect()
             services[profile.id] = nil
             browsers[BrowserLocation.server(profile.id).id] = nil
             connectionStates[profile.id] = .disconnected
@@ -215,13 +229,40 @@ final class AppModel {
     }
 
     func removeServer(id: UUID) async {
+        do {
+            try servers.remove(id: id)
+        } catch {
+            // The password is still in the Keychain, so keep the server listed
+            // where removing it can be tried again.
+            presentedFailure = PresentedFailure(
+                failure: BrowseFailure(localError: error, target: servers.profile(id: id)?.displayName ?? ""),
+                serverID: id
+            )
+            return
+        }
         await disconnect(from: id)
         services[id] = nil
+        sessionPasswords[id] = nil
         browsers[BrowserLocation.server(id).id] = nil
         connectionStates[id] = nil
-        try? servers.remove(id: id)
         if selectedLocation?.serverID == id { selectedLocation = servers.launchServer.map { .server($0.id) } }
         if secondaryLocation?.serverID == id { secondaryLocation = nil }
+    }
+
+    // MARK: - Uploads
+
+    /// Uploads files or folders picked from this device into `directory`.
+    @discardableResult
+    func upload(
+        _ urls: [URL], to destination: any FileProviding, directory: String
+    ) async -> [BrowseFailure] {
+        // Picked items can be anywhere the user has granted access to, so this
+        // source isn't tied to one of the sidebar's device locations.
+        let source = PickedFilesProvider(service: deviceFiles)
+        return await transferCoordinator.transfer(
+            urls.compactMap(FileItem.init(localURL:)), from: source, to: destination,
+            destinationDirectory: directory, mode: .copy, direction: .upload
+        )
     }
 
     // MARK: - Download destination

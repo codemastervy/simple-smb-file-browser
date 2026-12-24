@@ -14,6 +14,9 @@ struct ServerFormView: View {
     @State private var portText: String
     @State private var isTesting = false
     @State private var testResult: TestResult?
+    @State private var isFindingShares = false
+    @State private var foundShares: [String] = []
+    @State private var shareSearchMessage: String?
 
     private enum TestResult: Equatable {
         case success(shareCount: Int)
@@ -29,7 +32,7 @@ struct ServerFormView: View {
         self._makeDefault = State(
             initialValue: existing.map { model.servers.defaultServerID == $0.id } ?? model.servers.isEmpty
         )
-        self._password = State(initialValue: existing.flatMap { model.servers.password(for: $0) } ?? "")
+        self._password = State(initialValue: existing.flatMap { model.password(for: $0) } ?? "")
     }
 
     var body: some View {
@@ -45,6 +48,13 @@ struct ServerFormView: View {
                         .textInputAutocapitalization(.never)
                         #endif
                         .autocorrectionDisabled()
+                        .onChange(of: profile.host) { _, address in
+                            // A pasted smb:// or \\server\share address fills
+                            // in every field it covers.
+                            guard let filled = profile.applying(address: address) else { return }
+                            profile = filled
+                            portText = String(filled.port)
+                        }
                         .accessibilityIdentifier("serverForm.host")
                     LabeledField("Port", text: $portText, prompt: "445")
                         #if !os(macOS)
@@ -57,6 +67,7 @@ struct ServerFormView: View {
                         .textInputAutocapitalization(.never)
                         #endif
                         .accessibilityIdentifier("serverForm.share")
+                    shareFinder
                 }
 
                 Section("Sign In") {
@@ -82,10 +93,18 @@ struct ServerFormView: View {
                         .textInputAutocapitalization(.never)
                         #endif
 
+                    Toggle("Require Encryption", isOn: $profile.requiresEncryption)
+                        .accessibilityIdentifier("serverForm.requiresEncryption")
+                    if profile.requiresEncryption {
+                        Text("Connects only if the server supports SMB 3 encryption.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
                     Toggle("Save Credentials", isOn: $profile.saveCredentials)
                         .accessibilityIdentifier("serverForm.saveCredentials")
                     if !profile.saveCredentials {
-                        Text("The password won't be stored in the Keychain, and any password already saved for this server will be removed.")
+                        Text("The password is kept only until you close the app, and any password already saved for this server will be removed.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -143,6 +162,39 @@ struct ServerFormView: View {
     }
 
     // MARK: - Pieces
+
+    /// Asks the server which shares it has, so the name needn't be typed.
+    @ViewBuilder
+    private var shareFinder: some View {
+        Button {
+            Task { await findShares() }
+        } label: {
+            HStack {
+                Label("Find Shares", systemImage: "magnifyingglass")
+                if isFindingShares {
+                    Spacer()
+                    ProgressView().controlSize(.small)
+                }
+            }
+        }
+        .disabled(isFindingShares || !isPortValid || profile.host.isEmpty)
+        .accessibilityIdentifier("serverForm.findShares")
+
+        if !foundShares.isEmpty {
+            Picker("Shares Found", selection: $profile.shareName) {
+                if !foundShares.contains(profile.shareName) {
+                    Text("Choose…").tag(profile.shareName)
+                }
+                ForEach(foundShares, id: \.self) { Text($0).tag($0) }
+            }
+            .accessibilityIdentifier("serverForm.shares")
+        }
+        if let shareSearchMessage {
+            Text(shareSearchMessage)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
 
     @ViewBuilder
     private func testResultRow(_ result: TestResult) -> some View {
@@ -206,12 +258,26 @@ struct ServerFormView: View {
         }
     }
 
+    private func findShares() async {
+        isFindingShares = true
+        shareSearchMessage = nil
+        foundShares = []
+        defer { isFindingShares = false }
+        do {
+            foundShares = try await SMBService(profile: resolvedProfile, password: password).discoverShares()
+            if foundShares.isEmpty {
+                shareSearchMessage = "The server didn't list any shares. Type the name instead."
+            }
+        } catch {
+            shareSearchMessage = BrowseFailure(error: error, target: resolvedProfile.host).message
+        }
+    }
+
     private func save() {
         let candidate = resolvedProfile
-        let passwordToStore = candidate.saveCredentials ? password : nil
         dismiss()
         Task {
-            await model.saveServer(candidate, password: passwordToStore, makeDefault: makeDefault)
+            await model.saveServer(candidate, password: password, makeDefault: makeDefault)
         }
     }
 }

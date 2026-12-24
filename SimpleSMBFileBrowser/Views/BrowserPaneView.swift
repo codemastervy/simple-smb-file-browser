@@ -60,7 +60,7 @@ struct BrowserPaneView: View {
             // Recursive search happens provider-side, so a query change has to
             // re-list rather than just re-filter.
             guard browser.recursiveSearch else { return }
-            Task { await browser.searchModeChanged() }
+            Task { await browser.searchModeChanged(after: .milliseconds(350)) }
         }
         .task(id: browser.location.id) { await browser.load() }
         .dropDestination(for: FileTransferPayload.self) { payloads, _ in
@@ -101,7 +101,7 @@ struct BrowserPaneView: View {
         }
         .fileImporter(
             isPresented: $isImportingFiles,
-            allowedContentTypes: [.item],
+            allowedContentTypes: [.item, .folder],
             allowsMultipleSelection: true
         ) { result in
             handleImport(result)
@@ -196,18 +196,17 @@ struct BrowserPaneView: View {
         .safeAreaInset(edge: .bottom) {
             if isSelecting { batchActionBar }
         }
-        // Local failures appear inline; remote ones are escalated below.
+        // Problems with one item appear inline; connection problems are
+        // escalated below.
         .safeAreaInset(edge: .top) {
-            if let failure = browser.failure, !browser.provider.isRemote {
+            if let failure = browser.failure, !escalates(failure) {
                 failureBanner(failure)
             }
         }
-        // Any failure from a remote provider — a failed listing, delete, rename
-        // or folder creation, not just the initial connect — raises the
-        // full-screen modal, which is where the recovery actions live. Without
-        // this the view model recorded failures that nothing ever displayed.
+        // A remote provider that can't be reached or signed in to raises the
+        // full-screen modal, which is where the recovery actions live.
         .onChange(of: browser.failure) { _, failure in
-            guard let failure, browser.provider.isRemote else { return }
+            guard let failure, escalates(failure) else { return }
             model.presentedFailure = AppModel.PresentedFailure(
                 failure: failure,
                 serverID: browser.location.serverID
@@ -216,8 +215,12 @@ struct BrowserPaneView: View {
         }
     }
 
-    /// Inline error for on-device locations, where a full-screen connection
-    /// modal would be nonsense — there is no connection to retry.
+    private func escalates(_ failure: BrowseFailure) -> Bool {
+        browser.provider.isRemote && failure.isConnectionProblem
+    }
+
+    /// Inline error, for when a full-screen connection modal would be nonsense:
+    /// the location is on this device, or the connection itself is fine.
     private func failureBanner(_ failure: BrowseFailure) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: failure.symbolName)
@@ -327,22 +330,32 @@ struct BrowserPaneView: View {
                 .foregroundStyle(.secondary)
             Spacer(minLength: 8)
 
-            batchButton("Copy", systemImage: "doc.on.doc") {
-                destinationRequest = DestinationRequest(items: browser.selectedItems, mode: .copy)
+            batchButton(
+                browser.isEverythingSelected ? "Deselect All" : "Select All",
+                systemImage: browser.isEverythingSelected ? "checklist.unchecked" : "checklist.checked"
+            ) {
+                browser.toggleSelectAll()
             }
-            batchButton("Move", systemImage: "folder") {
-                destinationRequest = DestinationRequest(items: browser.selectedItems, mode: .move)
+            .keyboardShortcut("a", modifiers: .command)
+            .accessibilityIdentifier("browser.selectAll")
+            Group {
+                batchButton("Copy", systemImage: "doc.on.doc") {
+                    destinationRequest = DestinationRequest(items: browser.selectedItems, mode: .copy)
+                }
+                batchButton("Move", systemImage: "folder") {
+                    destinationRequest = DestinationRequest(items: browser.selectedItems, mode: .move)
+                }
+                batchButton("Download", systemImage: "arrow.down.circle") {
+                    downloadSelected()
+                }
+                .disabled(!browser.provider.isRemote)
+                batchButton("Delete", systemImage: "trash", isDestructive: true) {
+                    activeAlert = .delete(browser.selectedItems)
+                }
+                .accessibilityIdentifier("browser.batchDelete")
             }
-            batchButton("Download", systemImage: "arrow.down.circle") {
-                downloadSelected()
-            }
-            .disabled(!browser.provider.isRemote)
-            batchButton("Delete", systemImage: "trash", isDestructive: true) {
-                activeAlert = .delete(browser.selectedItems)
-            }
-            .accessibilityIdentifier("browser.batchDelete")
+            .disabled(isEmpty)
         }
-        .disabled(isEmpty)
         .padding(.leading, 16)
         .padding(.trailing, 8)
         .padding(.vertical, 6)
@@ -441,7 +454,7 @@ struct BrowserPaneView: View {
                 Button {
                     isImportingFiles = true
                 } label: {
-                    Label("Upload Files…", systemImage: "arrow.up.doc")
+                    Label("Upload Files or Folders…", systemImage: "arrow.up.doc")
                 }
                 .keyboardShortcut("u", modifiers: .command)
             } label: {
@@ -496,6 +509,15 @@ struct BrowserPaneView: View {
             activeAlert = .rename(item)
         } label: {
             Label("Rename…", systemImage: "pencil")
+        }
+        Button {
+            // Copying into the same folder gives the copy a free name.
+            let parent = browser.provider.isRemote
+                ? BrowsePath.parent(of: item.path) ?? BrowsePath.smbRoot
+                : (item.path as NSString).deletingLastPathComponent
+            performTransfer([item], to: parent, mode: .copy)
+        } label: {
+            Label("Duplicate", systemImage: "plus.square.on.square")
         }
         Button {
             destinationRequest = DestinationRequest(items: [item], mode: .copy)
@@ -572,31 +594,11 @@ struct BrowserPaneView: View {
         let destination = browser.provider
         let directory = browser.path
         Task {
-            for url in urls {
-                // Document-picker URLs are security-scoped; access must be
-                // opened explicitly and closed after, or the read fails.
-                let needsScope = url.startAccessingSecurityScopedResource()
-                defer { if needsScope { url.stopAccessingSecurityScopedResource() } }
-
-                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
-                let transferID = model.transfers.begin(
-                    fileName: url.lastPathComponent,
-                    direction: .upload,
-                    destinationLabel: destination.label,
-                    totalBytes: size
-                )
-                let progress = model.transfers.progressHandler(for: transferID)
-                let target = destination.joining(url.lastPathComponent, to: directory)
-                do {
-                    try await destination.importItem(from: url, to: target, progress: progress)
-                    model.transfers.finish(transferID, state: .completed)
-                } catch {
-                    model.transfers.finish(
-                        transferID,
-                        state: .failed(BrowseFailure(error: error, target: destination.label))
-                    )
-                }
-            }
+            // Document-picker URLs are security-scoped; access must be opened
+            // explicitly and closed after, or the read fails.
+            let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
+            defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
+            await model.upload(urls, to: destination, directory: directory)
             await browser.refresh()
         }
     }

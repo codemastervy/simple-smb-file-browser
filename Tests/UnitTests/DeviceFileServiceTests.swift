@@ -238,3 +238,33 @@ final class DeviceFileServiceTests: XCTestCase {
         XCTAssertNotNil(item.modifiedDate)
     }
 }
+
+extension DeviceFileServiceTests {
+    func testHiddenFilesAreListedSoAMoveCannotLoseThem() async throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hidden-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try "x".write(to: folder.appendingPathComponent(".env"), atomically: true, encoding: .utf8)
+
+        let items = try await DeviceFileService().listDirectory(atPath: folder.path)
+
+        XCTAssertEqual(items.map(\.name), [".env"])
+    }
+
+    func testRenameCanChangeOnlyTheCase() async throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("case-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try "x".write(to: folder.appendingPathComponent("notes.txt"), atomically: true, encoding: .utf8)
+        let service = DeviceFileService()
+        let listed = try await service.listDirectory(atPath: folder.path)
+        let item = try XCTUnwrap(listed.first)
+
+        try await service.rename(item, to: "Notes.txt")
+
+        let names = await service.existingNames(inDirectory: folder.path)
+        XCTAssertEqual(names, ["Notes.txt"])
+    }
+}

@@ -60,17 +60,27 @@ a search field filtering the current directory with an optional recursive toggle
 breadcrumbs on iPad and Mac, a back button on iPhone, pull-to-refresh on iOS and
 a toolbar refresh on Mac.
 
-**Operations.** Upload (via the document picker), Download, Rename, Move, Copy,
+**Operations.** Upload files or whole folders (via the document picker), Download,
+Duplicate, Rename, Move, Copy,
 Delete with confirmation, and New Folder. Multi-select supports batch delete,
 move, copy, and download. Name collisions are resolved by de-duplicating
-(`report.pdf` → `report 2.pdf`) rather than overwriting.
+(`report.pdf` → `report 2.pdf`) rather than overwriting, ignoring case the way
+SMB servers do. Characters a share refuses, such as `:` or `?`, become `_` when a
+local file is uploaded.
+
+**Adding a server.** Paste an address such as `smb://sam@nas.local/Media` or
+`\\nas\Media` into the host field and the other fields fill in. **Find Shares** asks
+the server which shares it has. **Require Encryption** refuses to connect unless the
+server supports SMB 3 encryption. With **Save Credentials** off, the password is
+kept in memory only until the app closes, then asked for again.
 
 **Transfers.** Progress with cancellation, plus a Transfers panel showing active
-and recent history, and a compact progress strip over the browser while anything
+and recent history with speed and time left, and a compact progress strip over the browser while anything
 is running.
 
 **Keyboard shortcuts** (Mac, and iPad with a hardware keyboard): ⇧⌘N new folder,
-⌘U upload, ⌘R refresh, ⌘1 toggle list/grid, ⌘⌫ delete.
+⌘U upload, ⌘R refresh, ⌘1 toggle list/grid, ⌘⌫ delete,
+⌘A select all while selecting.
 
 **Dual pane.** On iPad and Mac, two panes side by side — two shares, or a share
 and Device Files — with drag-and-drop between them.
@@ -80,7 +90,8 @@ language, naming the host: *"Couldn't reach 192.168.1.50 — the connection time
 out."* Actions are ordered by what is most likely to help: a rejected password
 leads with **Edit Connection**, a timeout leads with **Open [Recovery App]**, and
 **Retry** takes the prominent slot only when neither applies. **Open Settings** is
-always offered.
+always offered. Problems with a single item, such as a refused rename or a full
+disk, show as a banner over the listing instead.
 
 **Settings.** Recovery app (a VPN or tunnel app to launch when a server is
 unreachable — a short pre-filled list plus a custom URL scheme, with a Test
@@ -128,7 +139,7 @@ Committed on purpose, so none of it has to be reconstructed:
 | `Package.resolved` | pins AMSMB2 to the exact revision that fixes guest auth |
 | `*.entitlements`, `Info.plist` | sandbox and Info.plist keys, including the load-bearing `NSLocalNetworkUsageDescription` |
 | `Assets.xcassets` | app icon at every required size |
-| `Tests/` | 160 unit + 21 UI tests, plus the live SMB integration suite |
+| `Tests/` | about 200 unit + 21 UI tests, plus the live SMB integration suite |
 | `docs/screenshots/` | the screenshots in this README |
 
 Deliberately **not** committed: build output (`DerivedData`, `.dmg`, `.ipa`). It
@@ -258,6 +269,12 @@ file, because nothing lets a share write directly into iCloud; read progress map
 to the first half of the progress bar and write to the second, so it doesn't sit
 at 100% mid-transfer. Directories recurse, and a source directory is removed only
 once everything inside it has arrived.
+
+A cancelled or failed transfer never touches the original, and an incomplete copy
+is removed from the destination. AMSMB2 returns normally when a progress callback
+stops it, so the coordinator checks for a cancel itself before a move deletes
+anything. File names come from the server, so each is checked to be a single path
+component before it is joined to a local path.
 
 Cancellation lives in a lock-guarded registry rather than on the main actor,
 because AMSMB2 invokes progress callbacks on its own queue and **the callback's

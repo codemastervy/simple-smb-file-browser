@@ -80,17 +80,20 @@ actor DeviceFileService {
             .contentModificationDateKey, .creationDateKey,
         ]
 
+        // Hidden files are included. The browser hides them according to the
+        // user's setting, and a folder being moved has to bring them along:
+        // skipping them here meant they were deleted with the original.
         do {
             if recursive {
                 guard let enumerator = fileManager.enumerator(
                     at: directory, includingPropertiesForKeys: keys,
-                    options: [.skipsHiddenFiles, .skipsPackageDescendants]
+                    options: [.skipsPackageDescendants]
                 ) else { return [] }
                 return enumerator.compactMap { ($0 as? URL).flatMap(FileItem.init(localURL:)) }
             }
             let contents = try fileManager.contentsOfDirectory(
                 at: directory, includingPropertiesForKeys: keys,
-                options: [.skipsHiddenFiles]
+                options: []
             )
             return contents.compactMap(FileItem.init(localURL:))
         } catch {
@@ -137,7 +140,14 @@ actor DeviceFileService {
     func move(fromPath source: String, toPath destination: String) throws {
         let sourceURL = URL(fileURLWithPath: source)
         let destinationURL = URL(fileURLWithPath: destination)
-        guard !fileManager.fileExists(atPath: destinationURL.path) else {
+        // Changing only the case of a name finds the item itself on macOS's
+        // case-insensitive volumes. That is a rename, not a collision.
+        let changesCaseOnly = source != destination && source.lowercased() == destination.lowercased()
+        let isTaken = changesCaseOnly
+            ? existingNames(inDirectory: destinationURL.deletingLastPathComponent().path)
+                .contains(destinationURL.lastPathComponent)
+            : fileManager.fileExists(atPath: destinationURL.path)
+        guard !isTaken else {
             throw BrowseFailure(kind: .alreadyExists, target: destinationURL.lastPathComponent)
         }
         do {
