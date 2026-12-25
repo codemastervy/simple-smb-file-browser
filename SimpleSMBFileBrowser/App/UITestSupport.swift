@@ -1,9 +1,10 @@
+#if DEBUG
 import Foundation
 
 /// Launch-argument hooks that make the UI tests deterministic.
 ///
-/// All of it is gated on `-uiTesting`, which the app is never launched with in
-/// normal use. Without this, UI tests would depend on whatever servers and
+/// None of it is in release builds. In debug builds it is gated on `-uiTesting`,
+/// which the app is never launched with in normal use. Without this, UI tests would depend on whatever servers and
 /// credentials happen to be on the device, and the connection-failure modal
 /// could only be tested by unplugging a network cable.
 enum UITestSupport {
@@ -211,3 +212,4 @@ private actor StubSMBClient: SMBClient {
         }
     }
 }
+#endif
