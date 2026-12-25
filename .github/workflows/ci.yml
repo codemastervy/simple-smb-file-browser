@@ -18,7 +18,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Build and test
@@ -36,7 +36,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Build
@@ -47,3 +47,25 @@ jobs:
             -scheme SimpleSMBFileBrowser \
             -destination 'generic/platform=iOS Simulator' \
             2>&1 | tee build.log | grep -E "error:|\*\* " || { tail -60 build.log; exit 1; }
+
+  release:
+    name: Build (release)
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Build without the UI test support
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project SimpleSMBFileBrowser.xcodeproj \
+            -scheme SimpleSMBFileBrowser \
+            -configuration Release \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            2>&1 | tee build.log | grep -E "error:|\*\* " || { tail -60 build.log; exit 1; }
+          app=$(find "$RUNNER_TEMP/dd" -name 'Simple SMB' -type f -perm -u+x | head -1)
+          [ -n "$app" ] || { echo "::error::No app was built"; exit 1; }
+          if strings "$app" | grep -q uiTest; then echo "::error::UI test switches are in the release app"; exit 1; fi
